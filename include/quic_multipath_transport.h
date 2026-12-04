@@ -2,6 +2,7 @@
 #include "transport.h"
 #include "video_header.h"
 #include "priority_classifier.h"
+#include "datagram_queue.h"
 #include <string>
 #include <thread>
 #include <atomic>
@@ -90,44 +91,7 @@ public:
     void print_queue_stats() const;
 
 private:
-    struct QueuedDatagram {
-        ByteBuffer data;
-        uint32_t nalu_id = 0;
-        Priority priority = Priority::NORMAL;
-        std::chrono::steady_clock::time_point enqueued;
-    };
-
-    struct DropRecord {
-        size_t level;
-        uint32_t nalu_id;
-        size_t packets;
-    };
-
-    // Cola de salida con 4 niveles. No es thread-safe: se protege con
-    // send_mutex_ desde afuera.
-    struct PriorityQueues {
-        std::array<std::deque<QueuedDatagram>, 4> q; // 0=CRITICAL .. 3=LOW
-
-        bool empty() const;
-        size_t total_size() const;
-        void push(QueuedDatagram&& d);
-
-        // Nivel del que saldrá el siguiente datagrama (-1 si no hay nada).
-        int next_level() const;
-        QueuedDatagram* peek_next();
-        void pop_next();
-
-        // Quita TODOS los fragmentos encolados de una NALU en un nivel.
-        size_t purge_nalu(size_t level, uint32_t nalu_id);
-
-        // Víctima para backpressure: cabeza del nivel no vacío de MENOR
-        // prioridad. false si la cola está vacía.
-        bool pick_victim(size_t& level, uint32_t& nalu_id) const;
-
-        // Quita NALUs NORMAL/LOW que superaron su edad máxima.
-        void collect_expired(std::chrono::steady_clock::time_point now,
-                             std::vector<DropRecord>& out);
-    };
+    using PriorityQueues = DatagramPriorityQueues;
 
     // --- Hilo de red ---
     void network_thread_main();

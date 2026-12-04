@@ -1,0 +1,5 @@
+build-clean/
+build*/
+deps/
+certs/
+compile_commands.json

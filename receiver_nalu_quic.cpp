@@ -28,6 +28,8 @@
 #include <thread>
 #include <atomic>
 #include <cstring>
+#include <cstdlib>
+#include <string>
 #include <csignal>
 #include <cerrno>
 #include <chrono>
@@ -299,13 +301,22 @@ int main() {
         return 1;
     }
 
+    // RECEIVER_NO_PLAY=1: sin ffplay (pruebas sin pantalla); solo se escribe a disco.
+    const char* no_play_env = std::getenv("RECEIVER_NO_PLAY");
+    const bool no_play = no_play_env && *no_play_env && std::string(no_play_env) != "0";
+    // RECEIVER_OUTPUT: archivo H.264 de salida (default reconstructed2_quic).
+    const char* out_env = std::getenv("RECEIVER_OUTPUT");
+    const std::string out_path = (out_env && *out_env) ? out_env : "reconstructed2_quic";
+
     int ffplay_stdin_fd = -1;
     pid_t ffplay_pid = -1;
-    try {
-        ffplay_pid = launch_ffplay(ffplay_stdin_fd);
-    } catch (const std::exception& e) {
-        std::cerr << "Error lanzando ffplay: " << e.what() << std::endl;
-        return 1;
+    if (!no_play) {
+        try {
+            ffplay_pid = launch_ffplay(ffplay_stdin_fd);
+        } catch (const std::exception& e) {
+            std::cerr << "Error lanzando ffplay: " << e.what() << std::endl;
+            return 1;
+        }
     }
     // El escritor es dueño del fd a partir de aquí (lo cierra en stop()).
     FfplayWriter ffplay_writer(ffplay_stdin_fd, quic_config::FFPLAY_QUEUE_MAX_NALUS);
@@ -315,9 +326,9 @@ int main() {
     // El video se escribe a disco a medida que llega. Antes se acumulaba TODO
     // en un std::vector en RAM y se escribía al final: memoria creciente sin
     // límite y archivo perdido si el proceso moría por una señal no capturada.
-    std::ofstream outfile("reconstructed2_quic", std::ios::binary | std::ios::trunc);
+    std::ofstream outfile(out_path, std::ios::binary | std::ios::trunc);
     if (!outfile) {
-        std::cerr << "Aviso: no se pudo crear reconstructed2_quic; solo se reproducirá." << std::endl;
+        std::cerr << "Aviso: no se pudo crear " << out_path << "; solo se reproducirá." << std::endl;
     }
     auto save_nalu = [&outfile](const ByteBuffer& nalu) {
         static const uint8_t start_code[4] = {0, 0, 0, 1};

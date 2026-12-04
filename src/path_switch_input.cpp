@@ -57,6 +57,8 @@ void PathSwitchInput::thread_main() {
             ssize_t n = read(STDIN_FILENO, &c, 1);
             if (n == 1 && on_key_) {
                 on_key_(c);
+            } else if (n == 0) {
+                return;   // stdin cerrado (p. ej. </dev/null en pruebas): sin teclado
             }
         }
     }

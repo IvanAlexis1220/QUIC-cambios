@@ -1,5 +1,6 @@
 #include "quic_multipath_receiver.h"
 #include "quic_config.h"
+#include "quic_logging.h"
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <cstring>
@@ -34,6 +35,8 @@ QuicMultipathServer::QuicMultipathServer(const std::string& listen_ip,
             "No se pudo crear el contexto picoquic (servidor). "
             "Revisa que cert_file/key_file existan: " + cert_file + " / " + key_file);
     }
+
+    apply_quic_logging(quic_, "QuicMultipathServer");
 
     if (quic_config::ENABLE_MULTIPATH) {
         picoquic_set_default_multipath_option(quic_, 1);
@@ -154,13 +157,14 @@ void QuicMultipathServer::drain_outgoing() {
         int if_index = 0;
         picoquic_connection_id_t log_cid{};
         picoquic_cnx_t* last_cnx = nullptr;
-        size_t send_msg_size = 0;
 
+        // send_msg_size = nullptr: un paquete QUIC por sendto (sin GSO/coalescencia
+        // de segmentos), que es lo que se envía después.
         int ret = picoquic_prepare_next_packet_ex(
             quic_, picoquic_current_time(),
             send_buf, sizeof(send_buf), &send_length,
             &addr_to, &addr_from, &if_index,
-            &log_cid, &last_cnx, &send_msg_size);
+            &log_cid, &last_cnx, nullptr);
 
         if (ret != 0 || send_length == 0) {
             break;
