@@ -1,0 +1,1097 @@
+--- a/rf_modem.cpp
++++ b/rf_modem.cpp
+@@ -102,29 +102,70 @@
+     // ~52 portadoras activas de 64 => ~1.6 MHz a 2 Msps. Con 1.5 MHz de filtro
+     // analógico las portadoras de los bordes (y sus pilotos) salían atenuadas.
+     double bandwidth_hz = 2000000.0;
+-    // A 5 m la pérdida en espacio libre es ~46 dB: no hace falta potencia alta.
+-    // Punto de partida; calibrar con los niveles que imprime el programa.
+-    double tx_gain_db = 30.0;
+-    double rx_gain_db = 30.0;
++    // A 5 m la pérdida en espacio libre es ~46 dB (915 MHz). Conviene POCA
++    // ganancia de TX y ganancia de RX ALTA: el AD9361 tiene mejor figura de
++    // ruido con ganancia alta, y bajar la TX reduce además la fuga del TX
++    // propio hacia el RX propio en FDD. Estimación: TX 25 dB -> ~-45 dBm,
++    // RX ~-87 dBm a 5 m, ~-32 dBFS RMS con RX 50 dB (16 dB de margen a
++    // saturación). Punto de partida; calibrar con RX rms / pico / EVM que
++    // imprime el programa cada 5 s (objetivo: pico < 0.5, EVM < -15 dB).
++    double tx_gain_db = 25.0;
++    double rx_gain_db = 50.0;
+ 
+     // Debe coincidir con quic_config::RF_TUN_MTU (>= ~1270 para datagramas QUIC de 1200 B).
+     unsigned int mtu = 1400;
+ 
+     // Escala digital antes de convertir a SC16Q11. La salida OFDM de
+-    // liquid-dsp tiene RMS ~1.0 y picos de ~3x; con 0.3 los picos quedan por
+-    // debajo de 1.0 sin recorte.
+-    double tx_scale = 0.3;
++    // liquid-dsp tiene RMS complejo ~1.0 y PAPR de ~10-12 dB. Con 0.25 el
++    // RMS por componente es ~0.18 y los picos de 4 sigma (~0.71) no recortan;
++    // con 0.3 ya aparecían recortes esporádicos (EVM peor y espurias).
++    double tx_scale = 0.25;
+ 
+     // Solo half-duplex (misma frecuencia TX/RX): umbral de carrier sense
+     // (RMS de la señal normalizada, 0..1). Hay que calibrarlo con tu ruido de
+     // fondo y tu ganancia de RX.
+     double cs_threshold = 0.05;
++    // Half-duplex (misma frecuencia en TX y RX) solo si se pide explícitamente:
++    // antes era el modo por DEFECTO (bastaba con olvidar --txfreq/--rxfreq) y
++    // los ACKs de QUIC colisionaban con el video.
++    bool allow_half_duplex = false;
+ 
++    // Identificador de este nodo dentro del enlace (va en la cabecera de la
++    // trama OFDM). Sirve para descartar tramas PROPIAS (eco en half-duplex o
++    // acoplamiento) y tramas de otro enlace. 0 = último octeto de --cidr.
++    unsigned int node_id = 0;
++
++    // Esquema del payload. El receptor lo detecta solo (va en la cabecera de
++    // liquid), así que los dos nodos NO tienen que coincidir.
++    std::string mod_name = "qpsk";
++    std::string fec_name = "h128";   // Hamming(12,8), r=2/3
++
+     unsigned int ofdm_M = 64;
+     unsigned int ofdm_cp_len = 16;
+     unsigned int ofdm_taper_len = 4;
+ };
+ 
++// Cabecera de usuario de 8 bytes de ofdmflexframe (protegida por CRC32 + Golay
++// dentro de liquid): [0..2] = 'R','F','M'  [3] = versión  [4] = node_id
++// [5..7] = reservado.
++constexpr unsigned char kHdrMagic0 = 'R';
++constexpr unsigned char kHdrMagic1 = 'F';
++constexpr unsigned char kHdrMagic2 = 'M';
++constexpr unsigned char kHdrVersion = 1;
++
++// Parámetros del stream síncrono de libbladeRF.
++// TX: buffers PEQUEÑOS. Cada ráfaga (BURST_END) se rellena con ceros hasta
++// completar el buffer en curso; con 8192 muestras un paquete chico (ACK QUIC)
++// ocupaba >= 4.1 ms de aire a 2 Msps. Con 2048 ocupa >= 1 ms.
++constexpr unsigned int kTxNumBuffers   = 32;
++constexpr unsigned int kTxBufferSize   = 2048;   // múltiplo de 1024
++constexpr unsigned int kTxNumTransfers = 16;     // < kTxNumBuffers
++// RX: buffers grandes (menos interrupciones USB; importante en WSL2/usbipd).
++constexpr unsigned int kRxNumBuffers   = 16;
++constexpr unsigned int kRxBufferSize   = 8192;
++constexpr unsigned int kRxNumTransfers = 8;
++constexpr unsigned int kStreamTimeoutMs = 3500;
++
+ bool parse_args(int argc, char** argv, RfModemConfig& cfg) {
+     for (int i = 1; i < argc; ++i) {
+         std::string a = argv[i];
+@@ -148,6 +189,10 @@
+         else if (a == "--mtu") cfg.mtu = static_cast<unsigned int>(std::stoi(next("--mtu")));
+         else if (a == "--txscale") cfg.tx_scale = std::stod(next("--txscale"));
+         else if (a == "--cs-threshold") cfg.cs_threshold = std::stod(next("--cs-threshold"));
++        else if (a == "--half-duplex") cfg.allow_half_duplex = true;
++        else if (a == "--node-id") cfg.node_id = static_cast<unsigned int>(std::stoi(next("--node-id")));
++        else if (a == "--mod") cfg.mod_name = next("--mod");
++        else if (a == "--fec") cfg.fec_name = next("--fec");
+         else if (a == "-h" || a == "--help") return false;
+         else {
+             std::cerr << "Argumento desconocido: " << a << std::endl;
+@@ -160,9 +205,44 @@
+     }
+     if (cfg.tx_freq_hz < 0) cfg.tx_freq_hz = cfg.freq_hz;
+     if (cfg.rx_freq_hz < 0) cfg.rx_freq_hz = cfg.freq_hz;
++
++    // Con el layout BLADERF_RX_X1/TX_X1 libbladeRF SIEMPRE hace streaming del
++    // canal 0. Con --channel 1 se configuraban frecuencia/ganancia en TX2/RX2
++    // pero las muestras salían/entraban por TX1/RX1 (sin ganancia ni LO
++    // correctos): enlace muerto sin ningún error visible.
++    if (cfg.bladerf_channel != 0) {
++        std::cerr << "--channel " << cfg.bladerf_channel << " no está soportado: el stream "
++                  << "BLADERF_*_X1 solo usa el canal 0 (TX1/RX1). Conecta las antenas a "
++                  << "TX1/RX1." << std::endl;
++        return false;
++    }
++    if (cfg.tx_scale <= 0.0 || cfg.tx_scale > 1.0) {
++        std::cerr << "--txscale debe estar en (0, 1]" << std::endl;
++        return false;
++    }
++    if (cfg.mtu < 576 || cfg.mtu > 4000) {
++        std::cerr << "--mtu fuera de rango (576..4000)" << std::endl;
++        return false;
++    }
++    if (cfg.node_id == 0) {
++        // Último octeto de la IP de --cidr.
++        const std::string ip = cfg.tun_cidr.substr(0, cfg.tun_cidr.find('/'));
++        const size_t dot = ip.rfind('.');
++        if (dot != std::string::npos) {
++            cfg.node_id = static_cast<unsigned int>(std::stoul(ip.substr(dot + 1))) & 0xFFu;
++        }
++    }
++    cfg.node_id &= 0xFFu;
+     return true;
+ }
+ 
++bool in_ism_band(double f_lo, double f_hi) {
++    // Bandas ISM sin licencia en México/EE.UU. (IFT / FCC 15.247).
++    return (f_lo >= 902.0e6 && f_hi <= 928.0e6) ||
++           (f_lo >= 2400.0e6 && f_hi <= 2483.5e6) ||
++           (f_lo >= 5725.0e6 && f_hi <= 5850.0e6);
++}
++
+ void print_usage(const char* prog) {
+     std::cerr << "Uso: " << prog << " --cidr <ip/prefijo> [opciones]\n"
+               << "  --tun <nombre>       nombre de la interfaz tun (default rf0)\n"
+@@ -171,19 +251,23 @@
+               << "  --channel <0|1>      canal físico: 0=TX1/RX1, 1=TX2/RX2 (default 0)\n"
+               << "  --txfreq <Hz>        frecuencia de TRANSMISIÓN\n"
+               << "  --rxfreq <Hz>        frecuencia de RECEPCIÓN\n"
+-              << "  --freq <Hz>          atajo: misma frecuencia TX y RX (half-duplex, default 915e6)\n"
++              << "  --freq <Hz>          atajo: misma frecuencia TX y RX (requiere --half-duplex)\n"
++              << "  --half-duplex        permite TX y RX en la misma frecuencia (mejor esfuerzo)\n"
+               << "  --samplerate <Hz>    tasa de muestreo (default 2e6)\n"
+               << "  --bandwidth <Hz>     ancho de banda analógico (default 2e6)\n"
+-              << "  --txgain <dB>        ganancia TX (default 30)\n"
+-              << "  --rxgain <dB>        ganancia RX (default 30)\n"
+-              << "  --mtu <bytes>        MTU del tun (default 1400; mínimo ~1270 para QUIC)\n"
+-              << "  --txscale <0-1>      escala digital de la señal TX (default 0.3)\n"
++              << "  --txgain <dB>        ganancia TX (default 25)\n"
++              << "  --rxgain <dB>        ganancia RX (default 50)\n"
++              << "  --mtu <bytes>        MTU del tun (default 1400; mínimo ~1270 para QUIC)\n"
++              << "  --txscale <0-1>      escala digital de la señal TX (default 0.25)\n"
++              << "  --mod <esquema>      modulación del payload: qpsk, qam16, ... (default qpsk)\n"
++              << "  --fec <esquema>      FEC del payload: h128, secded7264, none, ... (default h128)\n"
++              << "  --node-id <0-255>    id de nodo en la cabecera (default: último octeto de --cidr)\n"
+               << "  --cs-threshold <x>   umbral de carrier sense en half-duplex (default 0.05)\n"
+-              << "\nRecomendado: FDD (una frecuencia por sentido). Path primario:\n"
+-              << "  Nodo A (emisor):   sudo " << prog << " --tun rf0 --cidr 10.10.1.1/30 --txfreq 915e6 --rxfreq 920e6\n"
+-              << "  Nodo B (receptor): sudo " << prog << " --tun rf0 --cidr 10.10.1.2/30 --txfreq 920e6 --rxfreq 915e6\n"
++              << "\nRecomendado: FDD (una frecuencia por sentido, >= 10 MHz de separación). Path primario:\n"
++              << "  Nodo A (emisor):   sudo " << prog << " --tun rf0 --cidr 10.10.1.1/30 --txfreq 910e6 --rxfreq 920e6\n"
++              << "  Nodo B (receptor): sudo " << prog << " --tun rf0 --cidr 10.10.1.2/30 --txfreq 920e6 --rxfreq 910e6\n"
+               << "Half-duplex (misma frecuencia, mejor esfuerzo):\n"
+-              << "  sudo " << prog << " --tun rf0 --cidr 10.10.1.1/30 --freq 915e6\n";
++              << "  sudo " << prog << " --tun rf0 --cidr 10.10.1.1/30 --freq 915e6 --half-duplex\n";
+ }
+ 
+ // ----------------------------------------------------------------------
+@@ -341,18 +425,19 @@
+ 
+     // Formato con metadatos (_META) para marcar cada trama como ráfaga; libbladeRF
+     // exige el mismo formato en RX y TX.
+-    const unsigned int num_buffers = 16;
+-    const unsigned int buffer_size = 8192;
+-    const unsigned int num_transfers = 8;
+-    const unsigned int timeout_ms = 3500;
+-
+     check_status(bladerf_sync_config(h.dev, BLADERF_TX_X1, BLADERF_FORMAT_SC16_Q11_META,
+-                     num_buffers, buffer_size, num_transfers, timeout_ms),
++                     kTxNumBuffers, kTxBufferSize, kTxNumTransfers, kStreamTimeoutMs),
+                  "bladerf_sync_config (TX)");
+     check_status(bladerf_sync_config(h.dev, BLADERF_RX_X1, BLADERF_FORMAT_SC16_Q11_META,
+-                     num_buffers, buffer_size, num_transfers, timeout_ms),
++                     kRxNumBuffers, kRxBufferSize, kRxNumTransfers, kStreamTimeoutMs),
+                  "bladerf_sync_config (RX)");
+ 
++    // Lo que de verdad aplicó la placa (redondeos de ganancia por tabla del AD9361).
++    bladerf_gain g_tx = 0, g_rx = 0;
++    if (bladerf_get_gain(h.dev, h.tx_ch, &g_tx) == 0 && bladerf_get_gain(h.dev, h.rx_ch, &g_rx) == 0) {
++        std::cout << "[rf_modem] Ganancia aplicada: TX=" << g_tx << " dB, RX=" << g_rx << " dB" << std::endl;
++    }
++
+     check_status(bladerf_enable_module(h.dev, h.tx_ch, true), "bladerf_enable_module (TX)");
+     check_status(bladerf_enable_module(h.dev, h.rx_ch, true), "bladerf_enable_module (RX)");
+ 
+@@ -379,6 +464,10 @@
+     std::atomic<uint32_t> tx_peak_q{0};
+     std::atomic<uint64_t> tx_clipped_samples{0};
+     std::atomic<int64_t> mute_until_ns{0};  // RX silenciado hasta este instante (cola de nuestra TX)
++    // Latencia máxima entre que bladerf_sync_tx() devuelve y la última muestra
++    // sale por la antena: lo que puede quedar en buffers en vuelo.
++    int64_t tx_pipeline_ns = 0;
++    double sample_rate_hz = 2.0e6;
+ };
+ 
+ // Cola acotada de bloques de muestras entre el hilo de lectura y el de DSP.
+@@ -424,28 +513,68 @@
+ // Contexto del callback de ofdmflexframesync
+ // ----------------------------------------------------------------------
+ struct RxCallbackContext {
+-    int tun_fd;
++    int tun_fd = -1;
++    unsigned int own_node_id = 0;
++    unsigned int mtu = 1400;
++    double sample_rate_hz = 2.0e6;
+     std::atomic<uint64_t> frames_valid{0};
+-    std::atomic<uint64_t> frames_invalid{0};
++    std::atomic<uint64_t> frames_invalid{0};       // CRC de payload falló
++    std::atomic<uint64_t> frames_header_bad{0};    // cabecera inválida (CRC) o de otro sistema
++    std::atomic<uint64_t> frames_self{0};          // tramas propias (eco), descartadas
++    std::atomic<uint64_t> frames_not_ip{0};        // payload que no es IPv4/IPv6 o mayor que la MTU
++    std::atomic<uint64_t> tun_write_errors{0};
+     std::atomic<uint64_t> bytes_delivered{0};
++    // Calidad de señal acumulada (x1000) desde el último reporte.
++    std::atomic<int64_t> evm_sum_mdb{0};
++    std::atomic<int64_t> rssi_sum_mdb{0};
++    std::atomic<int64_t> cfo_sum_hz{0};
++    std::atomic<uint64_t> quality_count{0};
+ };
+ 
+-int on_frame_received(unsigned char* /*header*/,
+-                       int /*header_valid*/,
++int on_frame_received(unsigned char* header,
++                       int header_valid,
+                        unsigned char* payload,
+                        unsigned int payload_len,
+                        int payload_valid,
+-                       framesyncstats_s /*stats*/,
++                       framesyncstats_s stats,
+                        void* userdata) {
+     auto* ctx = static_cast<RxCallbackContext*>(userdata);
++
++    if (!header_valid || header == nullptr ||
++        header[0] != kHdrMagic0 || header[1] != kHdrMagic1 ||
++        header[2] != kHdrMagic2 || header[3] != kHdrVersion) {
++        ctx->frames_header_bad.fetch_add(1);
++        return 0;
++    }
++    if (header[4] == static_cast<unsigned char>(ctx->own_node_id)) {
++        // Nuestra propia trama (half-duplex: la cola de la ráfaga sigue en el
++        // aire cuando se des-silencia el RX). Reinyectarla al TUN propio solo
++        // genera paquetes "martian" y engaña al carrier sense.
++        ctx->frames_self.fetch_add(1);
++        return 0;
++    }
++
++    // Calidad de la señal de tramas ajenas con cabecera válida.
++    ctx->evm_sum_mdb.fetch_add(static_cast<int64_t>(stats.evm * 1000.0f));
++    ctx->rssi_sum_mdb.fetch_add(static_cast<int64_t>(stats.rssi * 1000.0f));
++    ctx->cfo_sum_hz.fetch_add(static_cast<int64_t>(stats.cfo * ctx->sample_rate_hz));
++    ctx->quality_count.fetch_add(1);
++
+     if (!payload_valid || payload == nullptr || payload_len == 0) {
+         ctx->frames_invalid.fetch_add(1);
+         return 0;
+     }
++    const unsigned int ip_version = payload[0] >> 4;
++    if (payload_len > ctx->mtu || (ip_version != 4 && ip_version != 6)) {
++        ctx->frames_not_ip.fetch_add(1);
++        return 0;
++    }
+     ssize_t w = write(ctx->tun_fd, payload, payload_len);
+     if (w > 0) {
+         ctx->frames_valid.fetch_add(1);
+         ctx->bytes_delivered.fetch_add(static_cast<uint64_t>(w));
++    } else {
++        ctx->tun_write_errors.fetch_add(1);
+     }
+     return 0;
+ }
+@@ -467,13 +596,18 @@
+ // ----------------------------------------------------------------------
+ void tx_thread_main(bladerf* dev, int tun_fd,
+                      ofdmflexframegen fg, unsigned int symbol_len, float tx_scale,
++                     unsigned int node_id,
+                      LinkState& link,
+                      std::atomic<uint64_t>& frames_sent,
+-                     std::atomic<uint64_t>& bytes_sent) {
++                     std::atomic<uint64_t>& bytes_sent,
++                     std::atomic<uint64_t>& tx_errors) {
+     std::vector<std::complex<float>> symbol_buf(symbol_len);
+     std::vector<int16_t> iq_buf; // trama completa, intercalada I/Q
+     std::vector<uint8_t> pkt_buf(4096);
+-    unsigned char header[8] = {0};
++    // ofdmflexframegen ya añade CRC32 y longitud; la cabecera de usuario lleva
++    // la firma del sistema y el id de nodo (ver kHdrMagic*).
++    unsigned char header[8] = {kHdrMagic0, kHdrMagic1, kHdrMagic2, kHdrVersion,
++                               static_cast<unsigned char>(node_id), 0, 0, 0};
+ 
+     while (!g_stop.load()) {
+         pollfd pfd{};
+@@ -485,8 +619,6 @@
+         ssize_t n = read(tun_fd, pkt_buf.data(), pkt_buf.size());
+         if (n <= 0) continue;
+ 
+-        // El header de 8 bytes queda en ceros: ofdmflexframegen ya añade su
+-        // propio CRC32 y longitud de payload.
+         ofdmflexframegen_assemble(fg, header, pkt_buf.data(), static_cast<unsigned int>(n));
+ 
+         iq_buf.clear();
+@@ -525,23 +657,29 @@
+         meta.flags = BLADERF_META_FLAG_TX_BURST_START |
+                      BLADERF_META_FLAG_TX_NOW |
+                      BLADERF_META_FLAG_TX_BURST_END;
+-        int status = bladerf_sync_tx(dev, iq_buf.data(),
+-                                     static_cast<unsigned int>(iq_buf.size() / 2),
+-                                     &meta, 3500);
++        const unsigned int burst_samples = static_cast<unsigned int>(iq_buf.size() / 2);
++        int status = bladerf_sync_tx(dev, iq_buf.data(), burst_samples, &meta, kStreamTimeoutMs);
+         if (status != 0) {
++            tx_errors.fetch_add(1);
+             std::cerr << "[rf_modem] bladerf_sync_tx error: "
+                       << bladerf_strerror(status) << std::endl;
+         }
+ 
+         if (link.half_duplex) {
+-            // La cola de la ráfaga aún puede estar saliendo: se mantiene el RX
+-            // silenciado unos ms más para no decodificar nuestra propia señal.
+-            link.mute_until_ns.store(now_ns() + 5'000'000LL);
++            // bladerf_sync_tx() devuelve cuando las muestras se COPIARON a un
++            // buffer, no cuando salieron al aire. Antes se silenciaba el RX solo
++            // 5 ms, pero en vuelo podían quedar hasta 16x8192 muestras (65 ms
++            // a 2 Msps) y el nodo decodificaba su propia trama. Ahora: duración
++            // de la ráfaga + todo lo que puede estar en buffers + 2 ms de margen.
++            const int64_t burst_ns = static_cast<int64_t>(1e9 * burst_samples / link.sample_rate_hz);
++            link.mute_until_ns.store(now_ns() + burst_ns + link.tx_pipeline_ns + 2'000'000LL);
+             link.tx_active.store(false);
+         }
+ 
+-        frames_sent.fetch_add(1);
+-        bytes_sent.fetch_add(static_cast<uint64_t>(n));
++        if (status == 0) {
++            frames_sent.fetch_add(1);
++            bytes_sent.fetch_add(static_cast<uint64_t>(n));
++        }
+     }
+ }
+ 
+@@ -621,9 +759,10 @@
+ // ----------------------------------------------------------------------
+ // Estadísticas
+ // ----------------------------------------------------------------------
+-void stats_thread_main(const RxCallbackContext& rx_ctx,
++void stats_thread_main(RxCallbackContext& rx_ctx,
+                         const std::atomic<uint64_t>& tx_frames,
+                         const std::atomic<uint64_t>& tx_bytes,
++                        const std::atomic<uint64_t>& tx_errors,
+                         const SampleBlockQueue& queue,
+                         const std::atomic<uint64_t>& overruns,
+                         LinkState& link) {
+@@ -633,14 +772,32 @@
+         }
+         if (g_stop.load()) break;
+         std::cout << "[rf_modem] TX: " << tx_frames.load() << " tramas, "
+-                  << tx_bytes.load() << " bytes | RX: "
++                  << tx_bytes.load() << " bytes, " << tx_errors.load() << " errores | RX: "
+                   << rx_ctx.frames_valid.load() << " válidas, "
+-                  << rx_ctx.frames_invalid.load() << " inválidas, "
++                  << rx_ctx.frames_invalid.load() << " CRC payload mal, "
++                  << rx_ctx.frames_header_bad.load() << " cabecera mal/ajena, "
++                  << rx_ctx.frames_self.load() << " propias, "
++                  << rx_ctx.frames_not_ip.load() << " no-IP, "
+                   << rx_ctx.bytes_delivered.load() << " bytes entregados | "
+                   << "overruns bladeRF: " << overruns.load()
+                   << ", bloques DSP descartados: " << queue.overflow_blocks.load()
+                   << std::endl;
+ 
++        const uint64_t nq = rx_ctx.quality_count.exchange(0);
++        const double evm  = rx_ctx.evm_sum_mdb.exchange(0) / 1000.0;
++        const double rssi = rx_ctx.rssi_sum_mdb.exchange(0) / 1000.0;
++        const double cfo  = static_cast<double>(rx_ctx.cfo_sum_hz.exchange(0));
++        if (nq > 0) {
++            std::cout << "[rf_modem] Calidad (media de " << nq << " tramas): EVM="
++                      << evm / nq << " dB, RSSI(rel. liquid)=" << rssi / nq
++                      << " dB, CFO=" << cfo / nq << " Hz" << std::endl;
++            if (evm / nq > -12.0) {
++                std::cerr << "[rf_modem] AVISO: EVM > -12 dB: SNR insuficiente para QPSK+Hamming "
++                          << "con margen. Sube --rxgain (si el pico RX < 0.5) o --txgain del otro nodo."
++                          << std::endl;
++            }
++        }
++
+         const double rx_pk = link.rx_peak_q.exchange(0) / 10000.0;
+         const double rx_rms = link.rx_rms_q.exchange(0) / 10000.0;
+         const double tx_pk = link.tx_peak_q.exchange(0) / 10000.0;
+@@ -649,8 +806,10 @@
+                   << " | TX pico tras escala=" << tx_pk
+                   << ", muestras TX recortadas (acum.)=" << link.tx_clipped_samples.load()
+                   << std::endl;
+-        if (rx_pk > 0.9) {
+-            std::cerr << "[rf_modem] AVISO: RX cerca de saturación (pico>0.9). Baja --rxgain "
++        if (rx_pk > 0.7) {
++            // Con PAPR OFDM de ~10 dB, un pico > 0.7 deja el RMS a menos de
++            // ~10 dB del fondo de escala: el ADC/LNA ya recorta picos.
++            std::cerr << "[rf_modem] AVISO: RX cerca de saturación (pico>0.7). Baja --rxgain "
+                       << "o la --txgain del otro nodo." << std::endl;
+         }
+         if (tx_pk > 1.0) {
+@@ -674,88 +833,136 @@
+         return 1;
+     }
+ 
++
+     std::signal(SIGINT, handle_sigint);
+     std::signal(SIGTERM, handle_sigint);
++    std::signal(SIGPIPE, SIG_IGN);
+ 
+     LinkState link;
+     link.half_duplex = (std::fabs(cfg.tx_freq_hz - cfg.rx_freq_hz) < 1.0);
+     link.cs_threshold = cfg.cs_threshold;
+-    if (cfg.split_freq_flag_used && link.half_duplex) {
+-        std::cerr << "[rf_modem] AVISO: pasaste --txfreq/--rxfreq pero TX y RX quedaron en la MISMA "
+-                  << "frecuencia (¿falta una de las dos?). Se usará half-duplex." << std::endl;
++    link.sample_rate_hz = cfg.sample_rate_hz;
++    link.tx_pipeline_ns = static_cast<int64_t>(
++        1e9 * static_cast<double>(kTxNumBuffers) * kTxBufferSize / cfg.sample_rate_hz);
++
++    if (link.half_duplex && !cfg.allow_half_duplex) {
++        std::cerr << "[rf_modem] ERROR: TX y RX en la MISMA frecuencia (" << cfg.tx_freq_hz
++                  << " Hz). Si los dos nodos usan la misma --freq, los ACKs de QUIC (B->A) "
++                  << "colisionan con el video (A->B) y el RX decodifica la propia señal.\n"
++                  << "  Usa FDD:  --txfreq 910e6 --rxfreq 920e6 (nodo A) / "
++                  << "--txfreq 920e6 --rxfreq 910e6 (nodo B)\n"
++                  << "  o fuerza half-duplex de mejor esfuerzo con --half-duplex." << std::endl;
++        return 1;
+     }
+-    if (!link.half_duplex && std::fabs(cfg.tx_freq_hz - cfg.rx_freq_hz) < 3.0e6) {
+-        std::cerr << "[rf_modem] AVISO: TX y RX separadas menos de 3 MHz: el TX propio puede "
+-                  << "saturar/desensibilizar tu RX. Usa >=5 MHz (ideal 10 MHz) y antenas separadas."
+-                  << std::endl;
++    if (!link.half_duplex && std::fabs(cfg.tx_freq_hz - cfg.rx_freq_hz) < 5.0e6) {
++        std::cerr << "[rf_modem] AVISO: TX y RX separadas menos de 5 MHz: la fuga del TX propio "
++                  << "(antenas a pocos cm en la misma placa) llega 20-30 dB por encima de la señal "
++                  << "del otro nodo y puede desensibilizar el RX. Usa >= 10 MHz." << std::endl;
+     }
+     if (link.half_duplex) {
+-        std::cout << "[rf_modem] AVISO: TX y RX en la MISMA frecuencia (half-duplex). "
+-                  << "Se usa carrier sense + backoff, pero habrá colisiones si ambos nodos "
+-                  << "transmiten a la vez. Para QUIC se recomienda FDD (--txfreq/--rxfreq distintas)."
++        std::cout << "[rf_modem] AVISO: half-duplex en " << cfg.tx_freq_hz << " Hz. Carrier sense + "
++                  << "backoff; habrá colisiones si ambos nodos transmiten a la vez. RX silenciado "
++                  << (link.tx_pipeline_ns / 1000000) << " ms + duración de ráfaga tras cada TX."
+                   << std::endl;
+     }
++    {
++        const double half_bw = cfg.bandwidth_hz / 2.0;
++        if (!in_ism_band(cfg.tx_freq_hz - half_bw, cfg.tx_freq_hz + half_bw) ||
++            !in_ism_band(cfg.rx_freq_hz - half_bw, cfg.rx_freq_hz + half_bw)) {
++            std::cerr << "[rf_modem] AVISO: TX o RX (+/- " << half_bw / 1e6 << " MHz) queda fuera "
++                      << "de las bandas ISM 902-928 MHz / 2400-2483.5 MHz." << std::endl;
++        }
++    }
+     if (cfg.mtu < 1300) {
+         std::cout << "[rf_modem] AVISO: --mtu " << cfg.mtu << " es menor que lo que necesitan "
+-                  << "los datagramas QUIC de 1200 B (~1270 B con cabeceras)." << std::endl;
++                  << "los datagramas QUIC de 1200 B (~1260 B con cabeceras)." << std::endl;
+     }
+ 
++    // --- liquid-dsp: framer (TX) y sincronizador (RX) ---
++    // Se validan ANTES de tocar el TUN y la bladeRF para fallar rápido.
++    ofdmflexframegenprops_s fgprops;
++    ofdmflexframegenprops_init_default(&fgprops);
++    fgprops.check      = LIQUID_CRC_32;
++    fgprops.fec0       = LIQUID_FEC_NONE;
++    fgprops.fec1       = liquid_getopt_str2fec(cfg.fec_name.c_str());
++    fgprops.mod_scheme = liquid_getopt_str2mod(cfg.mod_name.c_str());
++    if (fgprops.fec1 == LIQUID_FEC_UNKNOWN || fgprops.mod_scheme == LIQUID_MODEM_UNKNOWN) {
++        std::cerr << "--mod/--fec desconocido (" << cfg.mod_name << " / " << cfg.fec_name << ")" << std::endl;
++        return 1;
++    }
++
++    ofdmflexframegen fg = ofdmflexframegen_create(
++        cfg.ofdm_M, cfg.ofdm_cp_len, cfg.ofdm_taper_len, nullptr, &fgprops);
++    if (fg == nullptr) {
++        std::cerr << "ofdmflexframegen_create falló" << std::endl;
++        return 1;
++    }
++    const unsigned int symbol_len = cfg.ofdm_M + cfg.ofdm_cp_len;
++
+     int tun_fd = -1;
+     try {
+         tun_fd = open_tun(cfg.tun_name);
+         configure_tun(cfg.tun_name, cfg.tun_cidr, cfg.mtu);
+         std::cout << "[rf_modem] Interfaz " << cfg.tun_name
+-                  << " lista con " << cfg.tun_cidr << " (mtu " << cfg.mtu << ")" << std::endl;
++                  << " lista con " << cfg.tun_cidr << " (mtu " << cfg.mtu
++                  << ", node_id " << cfg.node_id << ")" << std::endl;
+     } catch (const std::exception& e) {
+         std::cerr << "Error configurando TUN: " << e.what() << std::endl;
++        if (tun_fd >= 0) ::close(tun_fd);
++        ofdmflexframegen_destroy(fg);
+         return 1;
+     }
+ 
++    RxCallbackContext rx_ctx;
++    rx_ctx.tun_fd = tun_fd;
++    rx_ctx.own_node_id = cfg.node_id;
++    rx_ctx.mtu = cfg.mtu;
++    rx_ctx.sample_rate_hz = cfg.sample_rate_hz;
++    ofdmflexframesync fs = ofdmflexframesync_create(
++        cfg.ofdm_M, cfg.ofdm_cp_len, cfg.ofdm_taper_len, nullptr,
++        on_frame_received, &rx_ctx);
++    if (fs == nullptr) {
++        std::cerr << "ofdmflexframesync_create falló" << std::endl;
++        ofdmflexframegen_destroy(fg);
++        ::close(tun_fd);
++        return 1;
++    }
++
++    // La bladeRF se abre al final: su destructor (bladerf_close) corre antes
++    // que la destrucción de los objetos liquid y el cierre del TUN.
+     BladerfHandle bf;
+     try {
+         bf = open_bladerf(cfg);
+     } catch (const std::exception& e) {
+         std::cerr << "Error configurando bladeRF: " << e.what() << std::endl;
++        ofdmflexframegen_destroy(fg);
++        ofdmflexframesync_destroy(fs);
+         ::close(tun_fd);
+         return 1;
+     }
+ 
+-    // --- liquid-dsp: framer (TX) y sincronizador (RX) ---
+-    ofdmflexframegenprops_s fgprops;
+-    ofdmflexframegenprops_init_default(&fgprops);
+-    fgprops.check       = LIQUID_CRC_32;
+-    fgprops.fec0        = LIQUID_FEC_NONE;
+-    fgprops.fec1        = LIQUID_FEC_HAMMING128; // FEC ligero; súbelo si ves muchas tramas inválidas
+-    fgprops.mod_scheme  = LIQUID_MODEM_QPSK;
+-
+-    ofdmflexframegen fg = ofdmflexframegen_create(
+-        cfg.ofdm_M, cfg.ofdm_cp_len, cfg.ofdm_taper_len, nullptr, &fgprops);
+-    const unsigned int symbol_len = cfg.ofdm_M + cfg.ofdm_cp_len;
+-
+-    RxCallbackContext rx_ctx{tun_fd};
+-    ofdmflexframesync fs = ofdmflexframesync_create(
+-        cfg.ofdm_M, cfg.ofdm_cp_len, cfg.ofdm_taper_len, nullptr,
+-        on_frame_received, &rx_ctx);
+-
+     std::atomic<uint64_t> tx_frames{0};
+     std::atomic<uint64_t> tx_bytes{0};
++    std::atomic<uint64_t> tx_errors{0};
+     std::atomic<uint64_t> rx_overruns{0};
+ 
+     // 64 bloques de 4096 muestras ~ 0.13 s de margen a 2 Msps antes de descartar.
+     SampleBlockQueue sample_queue(64);
+ 
+     std::thread tx_thread(tx_thread_main, bf.dev, tun_fd, fg,
+-                           symbol_len, static_cast<float>(cfg.tx_scale),
+-                           std::ref(link), std::ref(tx_frames), std::ref(tx_bytes));
++                           symbol_len, static_cast<float>(cfg.tx_scale), cfg.node_id,
++                           std::ref(link), std::ref(tx_frames), std::ref(tx_bytes),
++                           std::ref(tx_errors));
+     std::thread rx_thread(rx_thread_main, bf.dev, std::ref(sample_queue),
+                            std::ref(link), std::ref(rx_overruns));
+     std::thread dsp_thread(dsp_thread_main, fs, std::ref(sample_queue));
+-    std::thread stats_thread(stats_thread_main, std::cref(rx_ctx),
+-                              std::cref(tx_frames), std::cref(tx_bytes),
++    std::thread stats_thread(stats_thread_main, std::ref(rx_ctx),
++                              std::cref(tx_frames), std::cref(tx_bytes), std::cref(tx_errors),
+                               std::cref(sample_queue), std::cref(rx_overruns),
+                               std::ref(link));
+ 
+-    std::cout << "[rf_modem] Corriendo. Ctrl+C para detener." << std::endl;
++    std::cout << "[rf_modem] Corriendo (mod=" << cfg.mod_name << ", fec=" << cfg.fec_name
++              << "). Ctrl+C para detener." << std::endl;
+ 
+     tx_thread.join();
+     rx_thread.join();
+@@ -763,6 +970,8 @@
+     dsp_thread.join();
+     stats_thread.join();
+ 
++    // Orden: primero se apaga la radio (ya no hay hilos que la usen), luego DSP y TUN.
++    bf = BladerfHandle();
+     ofdmflexframegen_destroy(fg);
+     ofdmflexframesync_destroy(fs);
+     ::close(tun_fd);
+--- a/capture_quic.cpp
++++ b/capture_quic.cpp
+@@ -29,6 +29,7 @@
+ 
+ int main() {
+     std::signal(SIGINT, handle_sigint);
++    std::signal(SIGTERM, handle_sigint);
+ 
+     QuicMultipathTransport::PathEndpoint primary;
+     primary.local_ip = quic_config::PRIMARY_LOCAL_IP;
+@@ -87,6 +88,16 @@
+ 
+         while (!g_stop) {
+             ByteBuffer chunk = source->read_chunk();
++            if (source->eof()) {
++                std::cerr << "ffmpeg terminó (¿cámara inaccesible?). Fin de la captura." << std::endl;
++                break;
++            }
++            if (!transport->connection_alive()) {
++                // picoquic cerró la conexión (idle timeout, error del peer): todo
++                // send_packet() devolvería -1 para siempre.
++                std::cerr << "La conexión QUIC se cerró. Fin de la captura." << std::endl;
++                break;
++            }
+             std::vector<ByteBuffer> nalus = source->obtain_nalus_from_chunk(chunk);
+ 
+             for (size_t idx = 0; idx < nalus.size(); ++idx) {
+--- a/receiver_nalu_quic.cpp
++++ b/receiver_nalu_quic.cpp
+@@ -286,6 +286,7 @@
+ 
+ int main() {
+     std::signal(SIGINT, handle_sigint);
++    std::signal(SIGTERM, handle_sigint);
+     std::signal(SIGPIPE, SIG_IGN); // ffplay cerrado no debe matar el receptor
+ 
+     std::unique_ptr<QuicMultipathServer> server;
+@@ -311,7 +312,19 @@
+ 
+     std::cout << "Escuchando QUIC en 0.0.0.0:" << quic_config::QUIC_SERVER_PORT << std::endl;
+ 
+-    std::vector<ByteBuffer> video;
++    // El video se escribe a disco a medida que llega. Antes se acumulaba TODO
++    // en un std::vector en RAM y se escribía al final: memoria creciente sin
++    // límite y archivo perdido si el proceso moría por una señal no capturada.
++    std::ofstream outfile("reconstructed2_quic", std::ios::binary | std::ios::trunc);
++    if (!outfile) {
++        std::cerr << "Aviso: no se pudo crear reconstructed2_quic; solo se reproducirá." << std::endl;
++    }
++    auto save_nalu = [&outfile](const ByteBuffer& nalu) {
++        static const uint8_t start_code[4] = {0, 0, 0, 1};
++        if (!outfile) return;
++        outfile.write(reinterpret_cast<const char*>(start_code), sizeof(start_code));
++        outfile.write(reinterpret_cast<const char*>(nalu.data()), static_cast<std::streamsize>(nalu.size()));
++    };
+     std::map<uint32_t, PendingNalu> pending_nalus;
+     RecieverMetrics reciever_metrics;
+ 
+@@ -373,7 +386,7 @@
+         reorder_buffer.pop_ready(ready);
+         for (auto& nalu : ready) {
+             ffplay_writer.push(nalu);
+-            video.push_back(std::move(nalu));
++            save_nalu(nalu);
+         }
+ 
+         if (received_any) {
+@@ -395,7 +408,7 @@
+             reorder_buffer.flush_all(remaining);
+             for (auto& nalu : remaining) {
+                 ffplay_writer.push(nalu);
+-                video.push_back(std::move(nalu));
++                save_nalu(nalu);
+             }
+ 
+             std::cout << "Último paquete alcanzado, fin" << std::endl;
+@@ -410,6 +423,8 @@
+                       << pending_abandoned + pending_nalus.size() << std::endl;
+             std::cout << "NALUs descartadas por ffplay atrasado: "
+                       << ffplay_writer.dropped() << std::endl;
++            std::cout << "Datagramas descartados en la cola de recepción: "
++                      << server->dropped_datagrams() << std::endl;
+ 
+             // Primero se termina ffplay (así un write bloqueado recibe EPIPE) y luego el escritor.
+             if (ffplay_pid > 0) {
+@@ -419,12 +434,6 @@
+             }
+             ffplay_writer.stop();
+ 
+-            std::ofstream outfile("reconstructed2_quic", std::ios::binary);
+-            static const uint8_t start_code[4] = {0, 0, 0, 1};
+-            for (const auto& v : video) {
+-                outfile.write(reinterpret_cast<const char*>(start_code), sizeof(start_code));
+-                outfile.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size()));
+-            }
+             outfile.close();
+             break;
+         }
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -68,13 +68,25 @@
+ find_package(OpenSSL REQUIRED)
+ find_package(Threads REQUIRED)
+ 
++set(HAVE_PICOQUIC ON)
+ if (NOT PICOQUIC_CORE_LIB OR NOT PICOTLS_CORE_LIB OR NOT PICOTLS_OPENSSL_LIB)
+-    message(FATAL_ERROR
+-        "No se encontraron las libs de picoquic/picotls. Verifica "
+-        "PICOQUIC_ROOT/PICOTLS_ROOT o compílalas primero (ver comentarios "
+-        "arriba en este archivo).")
++    # Antes era FATAL_ERROR: en un nodo sin picoquic tampoco se podía compilar
++    # rf_modem (que no depende de QUIC).
++    message(WARNING
++        "No se encontraron las libs de picoquic/picotls: se omiten capture_quic "
++        "y receiver_nalu_quic. Verifica PICOQUIC_ROOT/PICOTLS_ROOT.")
++    set(HAVE_PICOQUIC OFF)
+ endif()
++if (NOT PICOTLS_MINICRYPTO_LIB)
++    set(PICOTLS_MINICRYPTO_LIB "")
++endif()
++if (NOT PICOTLS_FUSION_LIB)
++    # picotls-fusion solo existe en x86_64 con AES-NI; en arm64 (OrbStack) no se genera.
++    set(PICOTLS_FUSION_LIB "")
++endif()
+ 
++if (HAVE_PICOQUIC)
++
+ include_directories(
+     "${PICOQUIC_ROOT}/picoquic"
+     "${PICOTLS_ROOT}/include"
+@@ -131,19 +143,29 @@
+ # --- 5. Flags de advertencia consistentes con el resto del proyecto ---
+ target_compile_options(capture_quic PRIVATE -Wall -std=c++17)
+ target_compile_options(receiver_nalu_quic PRIVATE -Wall -std=c++17)
++endif() # HAVE_PICOQUIC
+ 
+ # --- Módem SDR ---
++# OJO: liquid-dsp/ dentro de este repo está configurado para x86_64 con AVX
++# (liquid-dsp/config.h: HAVE_AVX=1). En el nodo arm64 (OrbStack) hay que
++# reconfigurarlo allí (./bootstrap.sh && ./configure) o instalar libliquid-dev.
+ find_library(LIBBLADERF_LIB NAMES bladeRF)
+-find_library(LIQUID_LIB NAMES liquid)
++find_library(LIQUID_LIB NAMES liquid
++             PATHS "${CMAKE_SOURCE_DIR}/liquid-dsp/build-install/lib" "${CMAKE_SOURCE_DIR}/liquid-dsp")
++find_path(LIQUID_INCLUDE_DIR NAMES liquid/liquid.h
++          PATHS "${CMAKE_SOURCE_DIR}/liquid-dsp/build-install/include")
+ 
+-add_executable(rf_modem rf_modem.cpp)
+-target_include_directories(rf_modem PRIVATE
+-    "${CMAKE_SOURCE_DIR}/liquid-dsp/build-install/include"
+-)
+-target_link_libraries(rf_modem
+-    ${LIBBLADERF_LIB}
+-    ${LIQUID_LIB}
+-    Threads::Threads
+-)
+-target_compile_options(rf_modem PRIVATE -Wall -std=c++17)
++if (LIBBLADERF_LIB AND LIQUID_LIB AND LIQUID_INCLUDE_DIR)
++    add_executable(rf_modem rf_modem.cpp)
++    target_include_directories(rf_modem PRIVATE "${LIQUID_INCLUDE_DIR}")
++    target_link_libraries(rf_modem
++        ${LIBBLADERF_LIB}
++        ${LIQUID_LIB}
++        Threads::Threads
++    )
++    target_compile_options(rf_modem PRIVATE -Wall -std=c++17)
++else()
++    message(WARNING "rf_modem omitido: libbladeRF='${LIBBLADERF_LIB}' "
++                    "liquid='${LIQUID_LIB}' liquid.h='${LIQUID_INCLUDE_DIR}'")
++endif()
+ 
+--- a/include/config.h
++++ b/include/config.h
+@@ -14,6 +14,19 @@
+     // Configuración de ffmpeg_video_source
+     constexpr size_t LECTURE_SIZE = 4096;
+ 
++    // Codificación H.264 (ffmpeg_video_source.cpp). Dimensionado para el enlace
++    // OFDM M=64, QPSK, Hamming(12,8) a 2 Msps: ~1.15 Mbps de goodput de video
++    // con el aire al 100 %. Se apunta a <= ~55 % de ocupación para dejar sitio
++    // a ráfagas de IDR, cabeceras QUIC y pérdidas por CRC.
++    constexpr int VIDEO_BITRATE_KBPS = 600;
++    // Buffer VBV: acota el tamaño de una IDR a ~VBV kbit (~22 datagramas,
++    // ~180 ms de aire). Antes (bitrate/2) una IDR podía ocupar >250 ms y hacía
++    // caducar (MAX_AGE_NORMAL_MS) los P que venían detrás.
++    constexpr int VIDEO_VBV_KBITS    = 200;
++    constexpr int VIDEO_WIDTH        = 640;   // alto: proporcional (scale=W:-2)
++    constexpr int VIDEO_FPS          = 15;
++    constexpr int VIDEO_GOP_FRAMES   = 30;    // 1 IDR cada 2 s
++
+     // Configuración para UDP transport
+     constexpr char SERVER_IP[] = "127.0.0.1";
+     constexpr uint16_t SERVER_PORT = 65432;
+--- a/include/ffmpeg_video_source.h
++++ b/include/ffmpeg_video_source.h
+@@ -24,8 +24,13 @@
+ 
+     void close();
+ 
++    // true cuando ffmpeg cerró su salida (terminó o murió). El bucle del
++    // emisor debe salir: si no, read_chunk() devuelve vacío en un bucle activo.
++    bool eof() const { return eof_; }
++
+ private:
+     pid_t pid_;
+     int stdout_fd_;
+     ByteBuffer stream_buffer_;
++    bool eof_ = false;
+ };
+--- a/include/quic_config.h
++++ b/include/quic_config.h
+@@ -60,13 +60,16 @@
+     //   Nodo B (receptor):  rf_modem --txfreq <B_TO_A> --rxfreq <A_TO_B>
+     //
+     // Ajusta a la banda ISM permitida en tu entorno.
+-    constexpr double PRIMARY_RF_FREQ_A_TO_B_HZ   = 915000000.0;   // video (emisor -> receptor)
++    // 10 MHz de separación (antes 5): a 5 m la fuga del TX propio hacia el RX
++    // propio (antenas a centímetros) es 20-30 dB más fuerte que la señal del
++    // otro nodo; más separación = más rechazo del filtro analógico del AD9361.
++    constexpr double PRIMARY_RF_FREQ_A_TO_B_HZ   = 910000000.0;   // video (emisor -> receptor)
+     constexpr double PRIMARY_RF_FREQ_B_TO_A_HZ   = 920000000.0;   // ACKs (receptor -> emisor)
+     constexpr double SECONDARY_RF_FREQ_A_TO_B_HZ = 2440000000.0;  // futuro, 2da bladeRF
+     constexpr double SECONDARY_RF_FREQ_B_TO_A_HZ = 2450000000.0;  // futuro, 2da bladeRF
+     constexpr double RF_SAMPLE_RATE_HZ = 2000000.0;
+-    constexpr double RF_TX_GAIN_DB     = 30.0;
+-    constexpr double RF_RX_GAIN_DB     = 30.0;
++    constexpr double RF_TX_GAIN_DB     = 25.0;   // punto de partida a 5 m; calibrar con EVM
++    constexpr double RF_RX_GAIN_DB     = 50.0;
+ 
+     // --- TLS ---
+     constexpr char SERVER_CERT_FILE[] = "certs/cert.pem";
+@@ -82,6 +85,14 @@
+     constexpr size_t QUIC_DATAGRAM_SAFE_PAYLOAD = 1200;
+     constexpr size_t RF_TUN_MTU = 1400;           // úsalo en rf_modem --mtu
+     constexpr size_t QUIC_WIRE_OVERHEAD_ESTIMATE = 64; // QUIC + UDP + IP, con margen
++    // Tamaño máximo de payload UDP que anunciamos (tp max_udp_payload_size).
++    // Sin esto picoquic hace PMTUD hasta 1440 B: con DF activo esos probes
++    // (1468 B en IP) no caben en la MTU 1400 del TUN y fallan con EMSGSIZE.
++    constexpr uint32_t QUIC_MAX_UDP_PAYLOAD = static_cast<uint32_t>(RF_TUN_MTU - 20 - 8);
++    // Control de congestión: BBR. Con NewReno (default de picoquic) cada CRC
++    // fallido del módem (pérdida NO congestiva) reduce cwnd a la mitad y la
++    // cola de datagramas se llena; BBR modela ancho de banda y RTT.
++    constexpr bool QUIC_USE_BBR = true;
+ 
+     // --- Cola de salida (emisor) ---
+     // Cola ÚNICA con 4 niveles de prioridad (el path lo decide picoquic según
+@@ -94,7 +105,10 @@
+     // Caducidad en cola (ms) para NALUs no críticas: pasado ese tiempo ya no
+     // sirve enviarlas (video en tiempo real). 0 = sin caducidad.
+     // CRITICAL (SPS/PPS) y HIGH (IDR) NO caducan por edad, solo por capacidad.
+-    constexpr uint32_t MAX_AGE_NORMAL_MS = 250;
++    // Debe superar el tiempo de aire de una IDR completa (~22 datagramas x 8.2 ms
++    // = ~180 ms con VIDEO_VBV_KBITS=200) más el RTT; si no, los P que vienen
++    // justo detrás de cada IDR caducan y el GOP entero se corrompe.
++    constexpr uint32_t MAX_AGE_NORMAL_MS = 400;
+     constexpr uint32_t MAX_AGE_LOW_MS    = 100;
+ 
+     // Orden de salida:
+@@ -112,6 +126,7 @@
+     constexpr uint32_t REORDER_MAX_HOLD_MS       = 500;  // tope absoluto de espera por una NALU en vuelo
+     constexpr uint32_t PENDING_NALU_TTL_MS       = 1000; // NALU incompleta sin fragmentos nuevos => se abandona
+     constexpr size_t   FFPLAY_QUEUE_MAX_NALUS    = 128;  // cola hacia ffplay antes de descartar P/SEI
+-    constexpr int      RX_IDLE_TIMEOUT_MS        = 5000; // fin de transmisión (solo cuenta tras el 1er datagrama)
++    constexpr int      RX_IDLE_TIMEOUT_MS        = 15000; // fin de transmisión (solo tras el 1er datagrama); 5 s cortaba el experimento ante un desvanecimiento corto
++    constexpr size_t   RX_DATAGRAM_QUEUE_MAX     = 2048;  // cola hilo de red -> hilo principal del receptor
+ 
+ } // namespace quic_config
+--- a/include/quic_multipath_transport.h
++++ b/include/quic_multipath_transport.h
+@@ -77,6 +77,7 @@
+ 
+     bool wait_ready(int timeout_ms);
+     bool is_ready() const { return is_ready_.load(); }
++    bool connection_alive() const { return cnx_alive_.load(); }
+     bool secondary_path_confirmed() const { return secondary_path_id_.load() != UINT64_MAX; }
+ 
+     // --- Diagnóstico de la cola ---
+--- a/include/quic_multipath_receiver.h
++++ b/include/quic_multipath_receiver.h
+@@ -42,6 +42,7 @@
+ 
+     void close();
+     bool has_client() const { return has_active_cnx_.load(); }
++    uint64_t dropped_datagrams() const { return dropped_datagrams_.load(); }
+ 
+ private:
+     void network_thread_main();
+@@ -66,6 +67,7 @@
+ 
+     std::atomic<bool> stop_{false};
+     std::atomic<bool> has_active_cnx_{false};
++    std::atomic<uint64_t> dropped_datagrams_{0};
+     std::thread net_thread_;
+ 
+     std::mutex queue_mutex_;
+--- a/src/ffmpeg_video_source.cpp
++++ b/src/ffmpeg_video_source.cpp
+@@ -25,7 +25,7 @@
+     const char* env_url = std::getenv("VIDEO_INPUT_URL");
+     const std::string url = (env_url && *env_url) ? env_url : FFMPEG_INPUT_URL;
+     const std::string kbps = std::to_string(config::VIDEO_BITRATE_KBPS) + "k";
+-    const std::string bufsize = std::to_string(config::VIDEO_BITRATE_KBPS / 2) + "k";
++    const std::string bufsize = std::to_string(config::VIDEO_VBV_KBITS) + "k";
+     const std::string gop = std::to_string(config::VIDEO_GOP_FRAMES);
+     const std::string vf = "scale=" + std::to_string(config::VIDEO_WIDTH) + ":-2,fps=" +
+                            std::to_string(config::VIDEO_FPS);
+@@ -141,8 +141,18 @@
+     }
+     if (pid_ > 0) {
+         kill(pid_, SIGTERM);
+-        int status;
+-        waitpid(pid_, &status, 0);
++        // Hasta 2 s para que ffmpeg termine; luego SIGKILL (sin zombis ni bloqueo infinito).
++        int status = 0;
++        pid_t r = 0;
++        for (int i = 0; i < 40; ++i) {
++            r = waitpid(pid_, &status, WNOHANG);
++            if (r != 0) break;
++            usleep(50000);
++        }
++        if (r == 0) {
++            kill(pid_, SIGKILL);
++            waitpid(pid_, &status, 0);
++        }
+         pid_ = -1;
+     }
+ }
+--- a/src/capture.cpp
++++ b/src/capture.cpp
+@@ -30,6 +30,7 @@
+ 
+ int main() {
+     std::signal(SIGINT, handle_sigint);
++    std::signal(SIGTERM, handle_sigint);
+ 
+     UdpTransport transport;
+     Paketizer logicPacket;
+@@ -46,6 +47,9 @@
+ 
+         while (!g_stop) {
+             ByteBuffer chunk = source->read_chunk();
++            if (source->eof()) {
++                break; // ffmpeg terminó: antes el bucle giraba en vacío al 100 % de CPU
++            }
+             std::vector<ByteBuffer> nalus = source->obtain_nalus_from_chunk(chunk);
+ 
+             for (size_t idx = 0; idx < nalus.size(); ++idx) {
+--- a/src/quic_multipath_transport.cpp
++++ b/src/quic_multipath_transport.cpp
+@@ -7,6 +7,7 @@
+ #include <net/if.h>
+ #include <netinet/in.h>
+ #include <unistd.h>
++#include <cerrno>
+ #include <cstring>
+ #include <stdexcept>
+ #include <iostream>
+@@ -196,26 +197,43 @@
+         picoquic_set_default_multipath_option(quic_, 1);
+     }
+ 
+-    // Anunciar soporte de datagramas QUIC (RFC 9221).
++    // Anunciar soporte de datagramas QUIC (RFC 9221) y acotar el tamaño de
++    // paquete a lo que cabe en el TUN del módem (evita probes PMTUD inútiles).
+     {
+         picoquic_tp_t tp = *picoquic_get_default_tp(quic_);
+         tp.max_datagram_frame_size = PICOQUIC_MAX_PACKET_SIZE;
++        tp.max_packet_size = quic_config::QUIC_MAX_UDP_PAYLOAD;
+         picoquic_set_default_tp(quic_, &tp);
+     }
++    if (quic_config::QUIC_USE_BBR) {
++        // En checkouts antiguos de picoquic sin *_by_name: incluir
++        // "picoquic_bbr.h" y usar picoquic_set_default_congestion_algorithm(quic_, picoquic_bbr_algorithm).
++        picoquic_set_default_congestion_algorithm_by_name(quic_, "bbr");
++    }
+ 
+     if (!open_bound_socket(primary_ep_, primary_fd_, primary_port_)) {
+         std::string ip = primary_ep_.local_ip;
+         cleanup();
+-        throw std::runtime_error("No se pudo abrir/bind el socket primario (" + ip + ")");
++        throw std::runtime_error("No se pudo abrir/bind el socket primario (" + ip + " en " +
++                                 primary_ep_.device_name + "). ¿Está corriendo rf_modem con --cidr " +
++                                 ip + "/30?");
+     }
+     warn_if_mtu_too_small(primary_ep_);
+ 
+     // El socket secundario solo existe si el multipath está habilitado.
+     if (secondary_enabled_) {
++        if (secondary_if_index_ == 0 && !secondary_ep_.device_name.empty()) {
++            std::cerr << "[QuicMultipathTransport] Aviso: la interfaz " << secondary_ep_.device_name
++                      << " no existe (¿falta la segunda instancia de rf_modem?)." << std::endl;
++        }
+         if (!open_bound_socket(secondary_ep_, secondary_fd_, secondary_port_)) {
+             std::cerr << "[QuicMultipathTransport] Aviso: no se pudo abrir el socket "
+                       << "secundario (" << secondary_ep_.local_ip << "). Se continúa "
+                       << "sólo con el path primario." << std::endl;
++            // Sin socket no hay segundo path: set_active_path(SECONDARY/BOTH)
++            // debe rechazarse en vez de quedar "esperando confirmación" para siempre.
++            secondary_enabled_ = false;
++            active_path_.store(ActivePath::PRIMARY);
+         } else {
+             warn_if_mtu_too_small(secondary_ep_);
+         }
+@@ -471,6 +489,11 @@
+     if (closed_.load() || !cnx_alive_.load()) return;
+     {
+         std::lock_guard<std::mutex> lock(send_mutex_);
++        // Antes ignoraba MAX_PENDING_DATAGRAMS: la cola podía crecer sin límite.
++        if (pending_.total_size() >= quic_config::MAX_PENDING_DATAGRAMS) {
++            dropped_packets_total_.fetch_add(1);
++            return;
++        }
+         QueuedDatagram d;
+         d.data = header.to_bytes();
+         d.nalu_id = header.nalu_id;
+@@ -730,8 +753,20 @@
+         if (fd < 0) fd = primary_fd_;
+ 
+         socklen_t addr_len = (addr_to.ss_family == AF_INET) ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+-        sendto(fd, send_buf, send_length, 0,
+-               reinterpret_cast<sockaddr*>(&addr_to), addr_len);
++        ssize_t sent = sendto(fd, send_buf, send_length, 0,
++                              reinterpret_cast<sockaddr*>(&addr_to), addr_len);
++        if (sent < 0) {
++            // EMSGSIZE: paquete > MTU del TUN con DF activo (probe PMTUD).
++            // ENOBUFS/EAGAIN: txqueuelen del TUN lleno (el módem no da abasto).
++            // En ambos casos el paquete se pierde y QUIC lo trata como pérdida.
++            const int err = errno;
++            static uint64_t send_errors = 0;
++            ++send_errors;
++            if ((send_errors & (send_errors - 1)) == 0) { // log en 1,2,4,8,... para no inundar
++                std::cerr << "[QuicMultipathTransport] sendto falló (" << std::strerror(err)
++                          << "), errores acumulados: " << send_errors << std::endl;
++            }
++        }
+     }
+ }
+ 
+--- a/src/quic_multipath_receiver.cpp
++++ b/src/quic_multipath_receiver.cpp
+@@ -45,11 +45,14 @@
+     {
+         picoquic_tp_t tp = *picoquic_get_default_tp(quic_);
+         tp.max_datagram_frame_size = PICOQUIC_MAX_PACKET_SIZE;
++        // Igual que el emisor: nada mayor que la MTU del TUN (ver quic_config.h).
++        tp.max_packet_size = quic_config::QUIC_MAX_UDP_PAYLOAD;
+         picoquic_set_default_tp(quic_, &tp);
+     }
+-#if QUIC_USE_PICOQUIC_SET_MTU_MAX
+-    picoquic_set_mtu_max(quic_, quic_config::QUIC_PICOQUIC_MTU_MAX);
+-#endif
++    if (quic_config::QUIC_USE_BBR) {
++        // El receptor también envía (ACKs); el CC de cada lado es independiente.
++        picoquic_set_default_congestion_algorithm_by_name(quic_, "bbr");
++    }
+ 
+     socket_fd_ = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+     if (socket_fd_ < 0) {
+@@ -199,6 +202,13 @@
+             ByteBuffer datagram(bytes, bytes + length);
+             {
+                 std::lock_guard<std::mutex> lock(queue_mutex_);
++                // Cola acotada: si el hilo principal se atrasa (ffplay, disco)
++                // antes crecía sin límite. Se descarta lo más viejo: en video en
++                // vivo lo reciente vale más.
++                if (received_datagrams_.size() >= quic_config::RX_DATAGRAM_QUEUE_MAX) {
++                    received_datagrams_.pop_front();
++                    dropped_datagrams_.fetch_add(1);
++                }
+                 received_datagrams_.push_back(std::move(datagram));
+             }
+             queue_cv_.notify_one();
+--- a/src/receiver_metrics.cpp
++++ b/src/receiver_metrics.cpp
+@@ -36,17 +36,21 @@
+     packets_recieved_ += 1;
+ 
+     if (packet.fragment_count > 1) { // Está fragmentada
+-        total_nalus_ += 1;
+         bool same_id = (temp_nalu_actual_id_ == packet.nalu_id);
+ 
+         if (same_id) {
+             temp_nalu_count_ += 1;
+         } else {
++            // Antes total_nalus_ se incrementaba con CADA fragmento: el total
++            // de NALUs salía inflado ~N veces para IDRs de N fragmentos.
++            total_nalus_ += 1;
+             calculate_differences(); // Métricas de la NALU anterior
+             temp_nalu_actual_id_ = packet.nalu_id;
+             temp_total_nalu_count_ = packet.fragment_count;
+             temp_nalu_count_ = 1;
+         }
++    } else {
++        total_nalus_ += 1; // NALU de un solo fragmento
+     }
+ 
+     // Paquetes fuera de orden
+@@ -86,7 +90,9 @@
+ 
+ void RecieverMetrics::calculate_differences() {
+     if (temp_total_nalu_count_ != 0) {
+-        uint64_t difference = temp_total_nalu_count_ - temp_nalu_count_;
++        // Con duplicados temp_nalu_count_ puede superar al total: evitar underflow.
++        uint64_t difference = (temp_total_nalu_count_ > temp_nalu_count_)
++                                  ? temp_total_nalu_count_ - temp_nalu_count_ : 0;
+         if (difference == 0) {
+             nalu_rebuilded_ += 1;
+         } else {
